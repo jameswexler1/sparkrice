@@ -1,17 +1,125 @@
 #!/bin/sh
-# Prints all batteries, their percentage remaining and an icon corresponding
-# to charge status (󰂄 for plugged up, 󰁹 for discharging on battery, etc.).
+# Battery status and charging controls for dwmblocks.
+
+read_charge_thresholds() {
+	charge_start=$(cat "$1/charge_control_start_threshold" 2>/dev/null) || return 1
+	charge_stop=$(cat "$1/charge_control_end_threshold" 2>/dev/null) || return 1
+	case $charge_start in ''|*[!0-9]*) return 1 ;; esac
+	case $charge_stop in ''|*[!0-9]*) return 1 ;; esac
+}
+
+charge_mode() {
+	case $charge_start:$charge_stop in
+		58:60) printf '%s' 'Home mode (60% limit)' ;;
+		0:100) printf '%s' 'Full mode (full charge)' ;;
+		*) printf '%s' 'Custom thresholds' ;;
+	esac
+}
+
+battery_details() {
+	for detail_battery in /sys/class/power_supply/BAT?*; do
+		[ -d "$detail_battery" ] || continue
+		detail_capacity=$(cat "$detail_battery/capacity" 2>/dev/null) || detail_capacity=unknown
+		detail_status=$(cat "$detail_battery/status" 2>/dev/null) || detail_status=unknown
+		printf '%s: %s%%: %s\n' "${detail_battery##*/}" "$detail_capacity" "$detail_status"
+		if read_charge_thresholds "$detail_battery"; then
+			printf 'Mode: %s\nStart threshold: %s%%; stop threshold: %s%%\n\n' \
+				"$(charge_mode)" "$charge_start" "$charge_stop"
+		else
+			printf 'Charging thresholds unavailable.\n\n'
+		fi
+	done
+}
+
+show_battery_status() {
+	notify-send "Battery charging status" "$(battery_details)
+Shift+left-click to change charging mode."
+}
+
+change_charge_mode() {
+	current_mode=
+	for mode_battery in /sys/class/power_supply/BAT?*; do
+		[ -d "$mode_battery" ] || continue
+		if ! read_charge_thresholds "$mode_battery"; then
+			notify-send -u critical "Battery charging" "Cannot read the charging thresholds for ${mode_battery##*/}."
+			return
+		fi
+		battery_mode=$(charge_mode)
+		if [ -z "$current_mode" ]; then
+			current_mode=$battery_mode
+		elif [ "$current_mode" != "$battery_mode" ]; then
+			current_mode='Mixed thresholds'
+		fi
+	done
+	if [ -z "$current_mode" ]; then
+		notify-send -u critical "Battery charging" "No battery was found."
+		return
+	fi
+
+	home_choice='Home mode: limit to 60%'
+	away_choice='Full mode: charge to 100%'
+	case $current_mode in
+		'Home mode (60% limit)') home_choice="$home_choice [current]" ;;
+		'Full mode (full charge)') away_choice="$away_choice [current]" ;;
+	esac
+	choice=$(printf '%s\n' "$home_choice" "$away_choice" |
+		dmenu -i -l 2 -p "Charging mode: current: $current_mode") || return
+
+	case $choice in
+		"$home_choice")
+			start_setting=58
+			stop_setting=60
+			expected_start=58
+			expected_stop=60
+			selected_mode='Home mode (60% limit)'
+			;;
+		"$away_choice")
+			start_setting=0
+			stop_setting=0
+			expected_start=0
+			expected_stop=100
+			selected_mode='Full mode (full charge)'
+			;;
+		*) return ;;
+	esac
+
+	export SUDO_ASKPASS="${SUDO_ASKPASS:-$HOME/.local/bin/dmenupass}"
+	if ! change_output=$(sudo -A /usr/bin/tpacpi-bat -s ST 0 "$start_setting" 2>&1 &&
+		sudo -A /usr/bin/tpacpi-bat -s SP 0 "$stop_setting" 2>&1); then
+		notify-send -u critical "Could not change charging mode" "The thresholds may have been partly changed.
+$(battery_details)
+$change_output"
+		return
+	fi
+
+	for verify_battery in /sys/class/power_supply/BAT?*; do
+		[ -d "$verify_battery" ] || continue
+		if ! read_charge_thresholds "$verify_battery" ||
+			[ "$charge_start" -ne "$expected_start" ] ||
+			[ "$charge_stop" -ne "$expected_stop" ]; then
+			notify-send -u critical "Charging mode could not be verified" "Requested: $selected_mode
+$(battery_details)"
+			return
+		fi
+	done
+	notify-send "Charging mode changed" "$selected_mode
+$(battery_details)"
+}
+
 case $BLOCK_BUTTON in
+	1) show_battery_status ;;
 	3) notify-send "󰁹 Battery module" "󰁹: discharging
 󰂑: not charging
 󰂊: stagnant charge
 󰂄: charging
 󰂅: charged
 󰂃: battery very low!
+- Left-click to show charging status.
+- Shift+left-click to change charging mode.
 - Scroll to adjust xbacklight." ;;
 	4) xbacklight -inc 10 ;;
 	5) xbacklight -dec 10 ;;
-	6) setsid -f "$TERMINAL" -e "$EDITOR" "$0" ;;
+	6) change_charge_mode ;;
 esac
 for battery in /sys/class/power_supply/BAT?*; do
 	[ -n "${capacity+x}" ] && printf " "

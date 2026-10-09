@@ -567,6 +567,7 @@ endfunction
 source ~/.config/nvim/functions/image.vim
 source ~/.config/nvim/functions/bib_inserter.vim
 source ~/.config/nvim/functions/table.vim
+source ~/.config/nvim/functions/redaction.vim
 
 " === HTML heading shortcuts with blank line + <++> and correct cursor ===
 augroup html_headings
