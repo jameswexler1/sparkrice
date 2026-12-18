@@ -27,6 +27,7 @@ INCLUDES=(
     ".config/nsxiv/exec/key-handler"
     ".config/nvim/init.vim"
     ".config/nvim/functions"
+    ".config/nvim/plugin/st-layout.lua"
     ".config/pinentry/preexec"
     ".config/pipewire/pipewire.conf.d/user-session.conf"
     ".config/pulse/daemon.conf"
