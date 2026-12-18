@@ -1,29 +1,69 @@
-
 #!/bin/bash
 
 declare -A languages=(
+	["Greek"]="gr"
 	["English"]="us"
 	["Portuguese"]="br"
 	["Hebrew"]="il"
 	["German"]="de"
 	["Polish"]="pl"
-	["Greek"]="gr"
 	["Russian"]="ru"
 	["Turkish"]="tr"
 )
 
-# Aks which language
-language_selection=$(printf "%s\n" "${!languages[@]}" | dmenu -p "Choose layout language:")
-[ -z "$language_selection" ] && notify-send "No layout selected. Exiting" && exit 1
+# Associative arrays do not preserve insertion order. Put Greek first.
+menu=(Greek)
+for language in "${!languages[@]}"; do
+    [[ $language == Greek ]] && continue
+    menu+=("$language")
+done
 
-
-layout="${languages[$language_selection]}"
-
-if [ -z "$layout" ]; then
-	notify-send "Invalid selection: $language_selection"
-	exit 1
+language_selection=$(printf "%s\n" "${menu[@]}" | dmenu -i -p "Choose layout language:")
+if [[ -z $language_selection ]]; then
+    notify-send "No layout selected. Exiting"
+    exit 1
 fi
 
-setxkbmap $layout
+layout="${languages[$language_selection]}"
+if [[ -z $layout ]]; then
+    notify-send "Invalid selection: $language_selection"
+    exit 1
+fi
+
+# dwm reads shortcuts from the first XKB group. Keep Brazilian there.
+switch_layout() {
+    if [[ $1 == br ]]; then
+        setxkbmap -layout br
+        return
+    fi
+
+    setxkbmap -layout "br,$1" || return 1
+    # Activate the second group for typing. XKB numbers groups from zero.
+    python3 - <<'PY'
+import ctypes as c
+
+x11 = c.CDLL("libX11.so.6")
+x11.XOpenDisplay.restype = c.c_void_p
+display = c.c_void_p(x11.XOpenDisplay(None))
+if not display:
+    raise SystemExit("Cannot open X display")
+
+core_keyboard = 0x0100  # XkbUseCoreKbd
+try:
+    if not x11.XkbLockGroup(display, core_keyboard, 1):
+        raise SystemExit("Cannot select the second keyboard group")
+    # XkbGetState waits for the server and returns the effective group first.
+    state = c.create_string_buffer(64)
+    if x11.XkbGetState(display, core_keyboard, state) != 0 or state.raw[0] != 1:
+        raise SystemExit("Keyboard group switch failed")
+finally:
+    x11.XCloseDisplay(display)
+PY
+}
+
+if ! switch_layout "$layout"; then
+    notify-send "Could not switch to $language_selection" "Press Super + F12 to restore Brazilian."
+    exit 1
+fi
 
 notify-send "Keyboard layout changed to $language_selection ($layout)"

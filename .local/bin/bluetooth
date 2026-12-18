@@ -1,8 +1,8 @@
 #!/bin/bash
 
 # Primary earbuds MAC (hardcoded for quick primary connect)
-PRIMARY_MAC="F0:AE:66:D3:56:FF"
-PRIMARY_NAME="Earbuds"  # For notifications; customize if needed
+PRIMARY_MAC="A8:D1:62:3C:2C:AC"
+PRIMARY_NAME="Galaxy Buds3 FE"
 
 # Log file
 LOG_FILE="/tmp/bluetooth_log.txt"
@@ -11,6 +11,18 @@ LOG_FILE="/tmp/bluetooth_log.txt"
 log() {
     echo "$(date) - $1" >> "$LOG_FILE"
 }
+
+# Use the controller's power state; the ThinkPad platform switch can be
+# unblocked while the actual hci0 radio is still blocked or powered off.
+is_powered_on() {
+    timeout 3 bluetoothctl show 2>> "$LOG_FILE" | grep -q "Powered: yes"
+}
+
+# Refresh the Bluetooth status block even when an error exits early.
+update_status() {
+    pkill -RTMIN+10 -x dwmblocks 2>/dev/null || true
+}
+trap update_status EXIT
 
 # Function to turn off Bluetooth cleanly
 turn_off_bluetooth() {
@@ -29,25 +41,31 @@ if ! systemctl is-active --quiet bluetooth; then
     sudo systemctl start bluetooth  # Remove sudo if user-level
 fi
 
-# Check state using rfkill (as in original script for reliability)
-if rfkill list bluetooth | grep -q "Soft blocked: no"; then
-    # Bluetooth is not blocked (on); turn off
+# Toggle according to the actual Bluetooth controller, not any rfkill switch.
+if is_powered_on; then
+    # Bluetooth is powered on; turn off.
     turn_off_bluetooth
 else
-    # Bluetooth is blocked (off); turn on
+    # Unblocking the ThinkPad switch reattaches the USB adapter. It takes
+    # time to load firmware, and its new rfkill switch may restore a block.
+    # Repeat both commands so the newly registered adapter is also unblocked
+    # and receives power on, rather than polling after one premature attempt.
     log "Unblocking and powering on Bluetooth..."
-    rfkill unblock bluetooth
-    bluetoothctl power on
-
-    # Poll for power on
-    for i in {1..10}; do
-        if bluetoothctl show | grep -q "Powered: yes"; then
+    for i in {1..15}; do
+        if ! rfkill unblock bluetooth >> "$LOG_FILE" 2>&1; then
+            log "Failed to unblock Bluetooth."
+            notify-send "Bluetooth" "Failed to unblock. See $LOG_FILE."
+            exit 1
+        fi
+        POWER_OUTPUT=$(timeout 5 bluetoothctl power on 2>&1)
+        log "Power-on attempt $i: $POWER_OUTPUT"
+        if is_powered_on; then
             break
         fi
         sleep 1
     done
 
-    if ! bluetoothctl show | grep -q "Powered: yes"; then
+    if ! is_powered_on; then
         notify-send "Bluetooth" "Failed to power on."
         log "Failed to power on Bluetooth."
         exit 1
@@ -176,5 +194,3 @@ else
     fi
 fi
 
-# Update dwmblocks (after any state change)
-kill -44 $(pidof dwmblocks)
