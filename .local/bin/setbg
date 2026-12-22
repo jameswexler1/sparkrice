@@ -1,41 +1,47 @@
 #!/bin/sh
-
-# This script does the following:
-#	Run by itself, set the wallpaper (at X start).
-#	If given a file, set that as the new wallpaper.
-#	If given a directory, choose random file in it.
-#	If wal is installed, also generates a colorscheme.
-
-# Location of link to wallpaper link.
-bgloc="${XDG_DATA_HOME:-$HOME/.local/share}/bg"
-
-# Configuration files of applications that have their themes changed by pywal.
-dunstconf="${XDG_CONFIG_HOME:-$HOME/.config}/dunst/dunstrc"
-zathuraconf="${XDG_CONFIG_HOME:-$HOME/.config}/zathura/zathurarc"
-
-# Give -s as parameter to make notifications silent.
-while getopts "s" o; do case "${o}" in
-	s) silent='1' ;;
-esac done
-
+# With no arguments restore the current wallpaper or use Spark's bundled image.
+data=${XDG_DATA_HOME:-$HOME/.local/share}
+config=${XDG_CONFIG_HOME:-$HOME/.config}
+bg=$data/bg
+fallback=$data/wallpapers/spark.jpg
+silent=0
+while getopts s option; do
+    case $option in s) silent=1 ;; *) exit 2 ;; esac
+done
 shift $((OPTIND - 1))
 
-trueloc="$(readlink -f "$1")" &&
-case "$(file --mime-type -b "$trueloc")" in
-	image/* ) ln -sf "$trueloc" "$bgloc" && [ -z "$silent" ] && notify-send -i "$bgloc" "Changing wallpaper..." ;;
-	inode/directory ) ln -sf "$(find "$trueloc" -iregex '.*.\(jpg\|jpeg\|png\|gif\)' -type f | shuf -n 1)" "$bgloc" && [ -z "$silent" ] && notify-send -i "$bgloc" "Random Wallpaper chosen." ;;
-	*) [ -z "$silent" ] && notify-send "🖼️ Error" "Not a valid image or directory." ; exit 1;;
-esac
+is_image() {
+    [ -f "$1" ] && [ -r "$1" ] || return 1
+    case $(file -Lb --mime-type -- "$1") in image/*) return 0 ;; *) return 1 ;; esac
+}
 
-# If pywal is installed, use it.
-if command -v wal >/dev/null 2>&1 ; then
-	wal -n -i "$(readlink -f $bgloc)" -o "${XDG_CONFIG_HOME:-$HOME/.config}/wal/postrun" >/dev/null 2>&1
-# If pywal is removed, return config files to normal.
+if [ "$#" -gt 0 ]; then
+    image=$(readlink -f -- "$1") || exit 1
+    if [ -d "$image" ]; then
+        image=$(find "$image" -type f -iregex '.*\.\(jpg\|jpeg\|png\|gif\)' | shuf -n 1)
+    fi
+    if ! is_image "$image"; then
+        [ "$silent" = 1 ] || notify-send 'Wallpaper' 'Choose an image or a directory containing images.'
+        exit 1
+    fi
+    mkdir -p "$data" || exit 1
+    if [ "$image" != "$bg" ]; then ln -sfT -- "$image" "$bg" || exit 1; fi
+    [ "$silent" = 1 ] || notify-send -i "$image" 'Changing wallpaper...'
+elif is_image "$bg"; then
+    image=$(readlink -f -- "$bg") || exit 1
 else
-	[ -f "$dunstconf.bak" ] && unlink "$dunstconf" && mv "$dunstconf.bak" "$dunstconf"
-	[ -f "$zathuraconf.bak" ] && unlink "$zathuraconf" && mv "$zathuraconf.bak" "$zathuraconf"
+    image=$fallback
+    is_image "$image" || exit 1
+    # Keep personal links, including temporarily disconnected drives.
+    if [ ! -e "$bg" ] && [ ! -L "$bg" ]; then ln -sT wallpapers/spark.jpg "$bg"; fi
 fi
 
-xwallpaper --zoom "$bgloc"
-# If running, dwm hit the key to refresh the color scheme.
-pidof dwm >/dev/null && xdotool key super+F5
+xwallpaper --zoom "$image" || exit 1
+if command -v wal >/dev/null 2>&1; then
+    wal -n -i "$image" -o "$config/wal/postrun" >/dev/null 2>&1 || exit 0
+else
+    for theme in "$config/dunst/dunstrc" "$config/zathura/zathurarc"; do
+        if [ -f "$theme.bak" ]; then mv -fT -- "$theme.bak" "$theme"; fi
+    done
+fi
+if pidof dwm >/dev/null; then xdotool key super+F5; fi
