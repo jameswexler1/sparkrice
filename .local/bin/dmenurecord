@@ -1,136 +1,128 @@
-#!/bin/sh
-# Usage:
-# `$0`: Ask for recording type via dmenu
-# `$0 screencast`: Record both audio and screen (microphone)
-# `$0 video`: Record only screen (with microphone)
-# `$0 audio`: Record only audio (microphone)
-# `$0 kill`: Kill existing recording
-#
-# If there is already a running instance, user will be prompted to end it.
-getdim() { xrandr | grep -oP '(?<=current ).*(?=,)' | tr -d ' ' ;}
-updateicon() { \
-	echo "$1" > /tmp/recordingicon
-	pkill -RTMIN+9 "${STATUSBAR:-dwmblocks}"
-	}
-killrecording() {
-	recpid="$(cat /tmp/recordingpid)"
-	kill -15 "$recpid"
-	rm -f /tmp/recordingpid
-	updateicon ""
-	pkill -RTMIN+9 "${STATUSBAR:-dwmblocks}"
-	}
-screencast() { \
-	ffmpeg -y \
-	-f x11grab \
-	-framerate 30 \
-	-s "$(getdim)" \
-	-i "$DISPLAY" \
-	-r 24 \
-	-use_wallclock_as_timestamps 1 \
-	$AUDIO_OPT \
-	-c:v libx264 \
-	-crf 0 -preset ultrafast -c:a aac \
-	"$HOME/screencast-$(date '+%y%m%d-%H%M-%S').mp4" &
-	echo $! > /tmp/recordingpid
-	updateicon "^c#FFD700^󰑊^d^ ^c#5691CA^󰍬^d^"
-	}
-video() { \
-	ffmpeg -y \
-	-f x11grab \
-	-framerate 30 \
-	-s "$(getdim)" \
-	-i "$DISPLAY" \
-	-r 24 \
-	-use_wallclock_as_timestamps 1 \
-	$AUDIO_OPT \
-	-c:v libx264 \
-	-crf 0 -preset ultrafast -c:a aac \
-	"$HOME/video-$(date '+%y%m%d-%H%M-%S').mp4" &
-	echo $! > /tmp/recordingpid
-	updateicon "^c#FFD700^󰑊^d^ ^c#5691CA^󰍬^d^"
-	}
-webcamhidef() { ffmpeg \
-	-f v4l2 \
-	-i /dev/video0 \
-	-video_size 1920x1080 \
-	"$HOME/webcam-$(date '+%y%m%d-%H%M-%S').mkv" &
-	echo $! > /tmp/recordingpid
-	updateicon "^c#FFD700^󰑊^d^"
-	}
-webcam() { ffmpeg \
-	-f v4l2 \
-	-i /dev/video0 \
-	-video_size 640x480 \
-	"$HOME/webcam-$(date '+%y%m%d-%H%M-%S').mkv" &
-	echo $! > /tmp/recordingpid
-	updateicon "^c#FFD700^󰖠^d^"
-	}
-audio() { \
-	ffmpeg \
-	$AUDIO_OPT \
-	-c:a flac \
-	"$HOME/audio-$(date '+%y%m%d-%H%M-%S').flac" &
-	echo $! > /tmp/recordingpid
-	updateicon "^c#5691CA^󰍬^d^"
-	}
-askrecording() { \
-	choice=$(printf "screencast\\nvideo\\nvideo selected\\naudio\\nwebcam\\nwebcam (hi-def)" | dmenu -i -p "Select recording style:")
-	if [ "$choice" != "webcam" ] && [ "$choice" != "webcam (hi-def)" ]; then
-		audiochoice=$(printf "microphone\\nsystem" | dmenu -i -p "Select audio source:")
-		if [ "$audiochoice" = "microphone" ]; then
-			AUDIO_OPT="-f alsa -ac 2 -thread_queue_size 1024 -i default"
-		else
-			if ! command -v pactl >/dev/null 2>&1; then
-				echo "Error: pactl not found. Install pulseaudio-utils to record system audio." >&2
-				exit 1
-			fi
-			sink=$(pactl get-default-sink)
-			if [ -z "$sink" ]; then
-				echo "Error: No default sink found." >&2
-				exit 1
-			fi
-			AUDIO_OPT="-f pulse -ac 2 -thread_queue_size 1024 -i ${sink}.monitor"
-		fi
-	else
-		AUDIO_OPT=""
-	fi
-	case "$choice" in
-		screencast) screencast;;
-		audio) audio;;
-		video) video;;
-		*selected) videoselected;;
-		webcam) webcam;;
-		"webcam (hi-def)") webcamhidef;;
-	esac
-	}
-asktoend() { \
-	response=$(printf "No\\nYes" | dmenu -i -p "Recording still active. End recording?") &&
-	[ "$response" = "Yes" ] && killrecording
-	}
-videoselected()
-{
-	slop -f "%x %y %w %h" > /tmp/slop
-	read -r X Y W H < /tmp/slop
-	rm /tmp/slop
-	ffmpeg -y \
-	-f x11grab \
-	-framerate 30 \
-	-video_size "$W"x"$H" \
-	-i :0.0+"$X,$Y" \
-	-r 24 \
-	-use_wallclock_as_timestamps 1 \
-	$AUDIO_OPT \
-	-c:v libx264 \
-	-crf 0 -preset ultrafast -c:a aac \
-	"$HOME/box-$(date '+%y%m%d-%H%M-%S').mp4" &
-	echo $! > /tmp/recordingpid
-	updateicon "^c#FFD700^󰑊^d^ ^c#5691CA^󰍬^d^"
+#!/bin/bash
+# With no argument, choose the recording and audio source in dmenu.
+# Direct modes (screencast, video, selected, audio) use the microphone.
+# "kill" asks the running FFmpeg to finish writing the file.
+umask 077
+state="${XDG_RUNTIME_DIR:-$HOME/.cache}/dmenurecord"
+log="${XDG_CACHE_HOME:-$HOME/.cache}/dmenurecord/ffmpeg.log"
+
+fail() {
+    printf 'Recording failed: %s\n' "$1" >&2
+    notify-send -u critical "Recording failed" "$1" 2>/dev/null || :
+    exit 1
 }
-case "$1" in
-	screencast) AUDIO_OPT="-f alsa -ac 2 -thread_queue_size 1024 -i default"; screencast;;
-	audio) AUDIO_OPT="-f alsa -ac 2 -thread_queue_size 1024 -i default"; audio;;
-	video) AUDIO_OPT="-f alsa -ac 2 -thread_queue_size 1024 -i default"; video;;
-	*selected) AUDIO_OPT="-f alsa -ac 2 -thread_queue_size 1024 -i default"; videoselected;;
-	kill) killrecording;;
-	*) ([ -f /tmp/recordingpid ] && asktoend && exit) || askrecording;;
+
+updateicon() {
+    # dwmblocks reads this path. Replace the file without following symlinks.
+    local tmp
+    tmp=$(mktemp /tmp/recordingicon.XXXXXXXX) || return
+    printf '%s\n' "$1" > "$tmp"
+    mv -fT "$tmp" /tmp/recordingicon || { rm -f "$tmp"; return 1; }
+    pkill -RTMIN+9 -x "${STATUSBAR:-dwmblocks}" 2>/dev/null || :
+}
+
+mkdir -p "$state" "${log%/*}" || fail "Could not create the recording directory."
+exec 9>"$state/lock" || fail "Cannot open the recording lock."
+# The lock is automatically released on exit. Never signal a saved PID.
+if ! flock -n 9; then
+    if [[ $1 != kill ]]; then
+        response=$(printf 'No\nYes\n' | dmenu -i -p "Recording still active. End recording?") || exit 0
+        [[ $response == Yes ]] || exit 0
+    fi
+    if [[ -p $state/control ]]; then
+        printf q 1<>"$state/control"
+    fi
+    exit 0
+fi
+updateicon ""
+[[ $1 == kill ]] && exit 0
+flock -u 9
+
+choice=$1
+source=microphone
+if [[ -z $choice ]]; then
+    choice=$(printf '%s\n' screencast video 'video selected' audio webcam 'webcam (hi-def)' |
+        dmenu -i -p "Select recording style:") || exit 0
+    [[ -n $choice ]] || exit 0
+    if [[ $choice != webcam* ]]; then
+        source=$(printf 'microphone\nsystem\n' | dmenu -i -p "Select audio source:") || exit 0
+        [[ -n $source ]] || exit 0
+    fi
+fi
+
+mic="^c#5691CA^󰍬^d^"
+camera="^c#FFD700^󰑊^d^"
+icon="$camera $mic"
+prefix=$choice
+ext=mp4
+inputs=()
+output=()
+case $choice in
+    screencast|video|selected|'video selected')
+        display=$DISPLAY
+        if [[ $choice == *selected ]]; then
+            command -v slop >/dev/null || fail "slop is required for area selection."
+            area=$(slop -f '%x %y %w %h') || exit 0
+            read -r x y w h <<< "$area"
+            [[ $w -gt 0 && $h -gt 0 ]] || exit 0
+            size="${w}x$h"
+            display+="+$x,$y"
+            prefix=box
+        else
+            size=$(xrandr --current | awk '/^Screen / {gsub(",", "", $10); print $8 "x" $10; exit}')
+            [[ $size =~ ^[0-9]+x[0-9]+$ ]] || fail "Cannot determine the screen size."
+        fi
+        inputs=(-f x11grab -framerate 30 -video_size "$size" -i "$display")
+        output=(-r 24 -c:v libx264 -crf 0 -preset ultrafast -c:a aac -ac 2)
+        ;;
+    audio)
+        icon=$mic
+        ext=flac
+        output=(-c:a flac -ac 2)
+        ;;
+    webcam|'webcam (hi-def)')
+        prefix=webcam
+        ext=mkv
+        icon="$camera^c#FFD700^󰖠^d^"
+        size=640x480
+        if [[ $choice == 'webcam (hi-def)' ]]; then size=1920x1080; icon=$camera; fi
+        inputs=(-f v4l2 -i /dev/video0)
+        output=(-s "$size")
+        ;;
+    *) fail "Unknown recording mode." ;;
 esac
+if [[ $prefix != webcam ]]; then
+    case $source in
+        microphone) inputs+=(-f alsa -i default) ;;
+        system)
+            sink=$(pactl get-default-sink) || fail "Cannot read the default audio output with pactl."
+            [[ -n $sink ]] || fail "No default audio output."
+            inputs+=(-f pulse -i "$sink.monitor")
+            ;;
+        *) fail "Unknown audio source." ;;
+    esac
+fi
+
+file="$HOME/$prefix-$(date '+%y%m%d-%H%M-%S').$ext"
+flock -n 9 || exit 0
+rm -f "$state/control"
+mkfifo "$state/control" || fail "Cannot create the recording control pipe."
+# Keep the read side open while FFmpeg starts so a stop request can queue.
+exec 3<>"$state/control" || fail "Cannot open the recording control pipe."
+(
+    trap 'rm -f "$state/control"; updateicon ""' EXIT
+    # Keep draining progress after startup. Closing the pipe early breaks FFmpeg.
+    ffmpeg -hide_banner -loglevel warning -nostats -n -stdin -stats_period 0.25 -progress pipe:1 \
+        "${inputs[@]}" "${output[@]}" "$file" <&3 2>"$log" |
+    while IFS='=' read -r key value; do
+        if [[ $key == out_time_us && $value =~ ^[1-9][0-9]*$ && ! $started ]]; then
+            started=yes
+            updateicon "$icon"
+        fi
+    done
+    rc=${PIPESTATUS[0]}
+    if (( rc != 0 )) || [[ ! -s $file ]]; then
+        fail "$(tail -n 2 "$log")
+See $log"
+    fi
+) </dev/null >/dev/null 2>&1 &

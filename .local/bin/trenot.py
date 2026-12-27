@@ -7,6 +7,7 @@ Requirements: pip install requests pytz
 Usage: python3 tui_treni_curses.py
 """
 import curses
+from urllib.parse import quote
 import requests
 import json
 import os
@@ -17,10 +18,46 @@ import calendar
 
 BASE_URL = "http://www.viaggiatreno.it/infomobilita/resteasy/viaggiatreno"
 TZ = pytz.timezone("Europe/Rome")
+# Other current clients send a browser User-Agent; requests' default may be rejected.
+HEADERS = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"}
+ALT_BASE_URL = "https://www.viaggiatreno.it/infomobilitamobile/resteasy/viaggiatreno"
+
+
+def http_get(url, timeout=10):
+    return requests.get(url, headers=HEADERS, timeout=timeout)
+
+
+def diagnose(dep_id="S01860", arr_id="S01700"):
+    """Print the raw answer to every kind of request the app makes (Pavia by default)."""
+    def show(label, url, **kwargs):
+        print(f"\n== {label}\n{url}")
+        try:
+            r = requests.get(url, timeout=10, **kwargs)
+        except Exception as e:
+            print(f"   FAILED: {type(e).__name__}: {e}")
+            return None
+        print(f"   HTTP {r.status_code}  {r.headers.get('content-type')}  {len(r.content)} bytes")
+        print("   " + r.text[:300].replace("\n", " "))
+        try:
+            return r.json()
+        except ValueError:
+            return None
+
+    when = quote(build_js_datetime_string(datetime.now(TZ)))
+    for base in (BASE_URL, ALT_BASE_URL):
+        show("station search", f"{base}/cercaStazione/Pavia", headers=HEADERS)
+        show("departures, default User-Agent", f"{base}/partenze/{dep_id}/{when}")
+        board = show("departures, browser User-Agent", f"{base}/partenze/{dep_id}/{when}", headers=HEADERS)
+        if isinstance(board, list) and board:
+            t = board[0]
+            print("   fields:", {k: t.get(k) for k in ("numeroTreno", "codOrigine", "dataPartenzaTreno",
+                                 "orarioPartenza", "categoria", "categoriaDescrizione")})
+            show("train status", f"{base}/andamentoTreno/{t.get('codOrigine')}/{t.get('numeroTreno')}/"
+                 f"{t.get('dataPartenzaTreno')}", headers=HEADERS)
 
 # ── Session cache (origin + route are immutable; delays are never cached) ──
+LOOKUP_ERROR = ""
 _cache_origin = {}   # train_number -> (origin_id, timestamp_ms)
-_cache_route  = {}   # (origin_id, train_number, timestamp_ms) -> stops list
 
 # ── Train type metadata ───────────────────────────────────────────────────────
 TRAIN_META = {
@@ -167,10 +204,10 @@ def build_js_datetime_string(dt):
     return dt.strftime("%a %b %d %Y %H:%M:%S GMT%z")
 
 def get_next_departures(station_id, custom_dt):
-    date_str = build_js_datetime_string(custom_dt)
+    date_str = quote(build_js_datetime_string(custom_dt))
     url = f"{BASE_URL}/partenze/{station_id}/{date_str}"
     try:
-        resp = requests.get(url, timeout=10)
+        resp = http_get(url, timeout=10)
         if resp.status_code == 200:
             return resp.json()
     except Exception:
@@ -182,7 +219,7 @@ def get_train_origin_and_timestamp(train_number):
         return _cache_origin[train_number]
     url = f"{BASE_URL}/cercaNumeroTrenoTrenoAutocomplete/{train_number}"
     try:
-        resp = requests.get(url, timeout=10)
+        resp = http_get(url, timeout=10)
         if resp.status_code == 200:
             text = resp.text.strip()
             for line in text.split("\n"):
@@ -197,25 +234,10 @@ def get_train_origin_and_timestamp(train_number):
         pass
     return None, None
 
-def get_full_route(origin_id, train_number, timestamp_ms):
-    key = (origin_id, train_number, timestamp_ms)
-    if key in _cache_route:
-        return _cache_route[key]
-    url = f"{BASE_URL}/tratteCanvas/{origin_id}/{train_number}/{timestamp_ms}"
-    try:
-        resp = requests.get(url, timeout=10)
-        if resp.status_code == 200:
-            data = resp.json()
-            _cache_route[key] = data
-            return data
-    except Exception:
-        pass
-    return None
-
 def get_train_status(origin_id, train_number, timestamp_ms):
     url = f"{BASE_URL}/andamentoTreno/{origin_id}/{train_number}/{timestamp_ms}"
     try:
-        resp = requests.get(url, timeout=10)
+        resp = http_get(url, timeout=10)
         if resp.status_code == 200:
             return resp.json()
     except Exception:
@@ -231,25 +253,23 @@ def format_timestamp_epoch_ms(ms):
         return "  -  "
 
 def resolve_station(name, stdscr):
-    url = f"{BASE_URL}/cercaStazione/{name}"
+    global LOOKUP_ERROR
+    name = name.strip()
+    LOOKUP_ERROR = f"Stazione '{name}' non trovata (scrivi l'inizio del nome)."
     try:
-        resp = requests.get(url, timeout=10)
-        if resp.status_code != 200:
-            return None, None
+        resp = http_get(f"{BASE_URL}/cercaStazione/{quote(name, safe='')}", timeout=10)
+        resp.raise_for_status()
         data = resp.json()
-        if not data:
-            return None, None
-    except Exception:
+    except Exception as e:
+        LOOKUP_ERROR = f"Errore di rete o del servizio: {type(e).__name__}"
         return None, None
-
-    target_lower = name.lower()
-    exact = [s for s in data if
-             (s.get("label") or "").lower() == target_lower or
-             (s.get("nomeLungo") or "").lower() == target_lower]
-    if len(exact) == 1:
-        return exact[0].get("id"), exact[0].get("nomeLungo") or name
-
-    # Multiple results: selection modal
+    if not data:
+        return None, None
+    target = name.lower()
+    for key in ("nomeLungo", "label"):       # the full name is unique, labels are not
+        exact = [x for x in data if (x.get(key) or "").lower() == target]
+        if len(exact) == 1:
+            return exact[0].get("id"), exact[0].get("nomeLungo") or name
     selected = 0
     scroll_top = 0
     border_attr = curses.color_pair(10)
@@ -294,6 +314,12 @@ def resolve_station(name, stdscr):
         elif key in (27, ord('q')):
             return None, None
 
+def lookup_station(name, stdscr):
+    """Like resolve_station, but keeps the typed name if the lookup fails or is cancelled."""
+    station_id, full_name = resolve_station(name, stdscr)
+    return station_id, full_name or name
+
+
 def time_picker_modal(stdscr, current_dt):
     year   = current_dt.year
     month  = current_dt.month
@@ -305,6 +331,7 @@ def time_picker_modal(stdscr, current_dt):
     border_attr = curses.color_pair(10)
     header_attr = curses.color_pair(2) | curses.A_BOLD
     while True:
+        day = min(day, calendar.monthrange(year, month)[1])
         stdscr.clear()
         h, w = stdscr.getmaxyx()
         modal_w = 44
@@ -387,6 +414,8 @@ def fetch_trains(dep_id, dep_name, arr_id, arr_name, custom_dt, stdscr):
         safe_addstr(stdscr, my + 4, mx + 2, route[:mw-4], curses.color_pair(1))
         stdscr.refresh()
 
+    if custom_dt is None:          # None means "now"
+        custom_dt = datetime.now(TZ)
     found = []
     error_msg = ""
     max_check_per_batch = 30
@@ -398,43 +427,44 @@ def fetch_trains(dep_id, dep_name, arr_id, arr_name, custom_dt, stdscr):
     while len(found) < min_trains and iteration < max_iterations:
         draw_loading(f"Scaricando partenze... (trovati {len(found)})")
         departures = get_next_departures(dep_id, query_dt)
-        if not departures:
+        if departures is None:
             error_msg = "⚠️  Errore API partenze."
             break
         now_ms = int(query_dt.timestamp() * 1000)
         upcoming = [t for t in departures
                     if int(t.get("orarioPartenza") or t.get("partenzaTeorico") or 0) >= now_ms]
         if not upcoming:
-            error_msg = "⚠️  Nessuna partenza trovata."
-            break
+            query_dt += timedelta(hours=1)
+            iteration += 1
+            continue
         for train in sorted(upcoming, key=lambda t: int(
                 t.get("orarioPartenza") or t.get("partenzaTeorico") or 0))[:max_check_per_batch]:
             train_number = train.get("numeroTreno")
             if not train_number:
                 continue
             draw_loading(f"Analisi treno {train_number}... (trovati {len(found)})")
-            origin_id, timestamp_ms = get_train_origin_and_timestamp(train_number)
+            origin_id = train.get("codOrigine")
+            timestamp_ms = train.get("dataPartenzaTreno")
+            if not (origin_id and timestamp_ms):
+                origin_id, timestamp_ms = get_train_origin_and_timestamp(train_number)
             if not origin_id:
                 continue
-            stops = get_full_route(origin_id, train_number, timestamp_ms)
+            stops = (get_train_status(origin_id, train_number, timestamp_ms) or {}).get("fermate")
             if not stops:
                 continue
-            dep_index = next((idx for idx, stop in enumerate(stops)
-                              if (stop.get("stazione") or "").strip().lower() == dep_name.lower()), None)
-            if dep_index is None:
+            ids = [stop.get("id") for stop in stops]
+            if dep_id not in ids or arr_id not in ids[ids.index(dep_id) + 1:]:
                 continue
-            arr_index = next((idx for idx in range(dep_index + 1, len(stops))
-                              if (stops[idx].get("stazione") or "").strip().lower() == arr_name.lower()), None)
-            if arr_index is None:
-                continue
+            arr_index = ids.index(arr_id, ids.index(dep_id) + 1)
             scheduled = format_timestamp_epoch_ms(
                 train.get("orarioPartenza") or train.get("partenzaTeorico") or 0)
             ritardo  = int(train.get("ritardo") or 0)
             full_dest = train.get("destinazione") or "-"
-            tipo      = (train.get("categoria") or "REG").upper()
+            words     = (train.get("categoriaDescrizione") or train.get("categoria") or "REG").split()
+            tipo      = words[-1].upper() if words else "REG"
             # Compute journey duration
             dep_ms  = int(train.get("orarioPartenza") or train.get("partenzaTeorico") or 0)
-            arr_raw = stops[arr_index].get("arrivoTeorico") or stops[arr_index].get("partenzaTeorica") or 0
+            arr_raw = stops[arr_index].get("arrivo_teorico") or stops[arr_index].get("partenza_teorica") or 0
             arr_ms  = int(arr_raw) if arr_raw else 0
             if dep_ms and arr_ms and arr_ms > dep_ms:
                 duration_min = (arr_ms - dep_ms) // 60000
@@ -453,7 +483,8 @@ def fetch_trains(dep_id, dep_name, arr_id, arr_name, custom_dt, stdscr):
             })
         if upcoming:
             last_ms = sorted(upcoming, key=lambda t: int(
-                t.get("orarioPartenza") or t.get("partenzaTeorico") or 0))[-1].get("orarioPartenza") or 0
+                t.get("orarioPartenza") or t.get("partenzaTeorico") or 0))[-1]
+            last_ms = int(last_ms.get("orarioPartenza") or last_ms.get("partenzaTeorico") or 0)
             query_dt = datetime.fromtimestamp(last_ms / 1000, TZ) + timedelta(minutes=1)
         iteration += 1
 
@@ -538,7 +569,7 @@ def main(stdscr):
     last_refresh = 0
     last_refresh_details = 0
     app_mode  = "input"
-    custom_dt = datetime.now(TZ)
+    custom_dt = None               # None = now, until a time is picked
     query_time_str = "adesso"
     favorites = ["Pavia", "Voghera", "Milano Centrale", "Milano Rogoredo", "Milano Lambrate"]
     status    = "NORMAL  j/k naviga   i inserisci   Enter conferma   ? aiuto   :q esci"
@@ -717,10 +748,10 @@ def main(stdscr):
             for idx in range(details_scroll, min(details_scroll + visible, len(fermate))):
                 stop      = fermate[idx]
                 station   = (stop.get("stazione") or "-")[:26]
-                s_dep     = format_timestamp_epoch_ms(stop.get("partenzaTeorica", 0)) if stop.get("partenzaTeorica") else "  -  "
+                s_dep     = format_timestamp_epoch_ms(stop.get("partenza_teorica", 0)) if stop.get("partenza_teorica") else "  -  "
                 a_dep     = format_timestamp_epoch_ms(stop.get("partenzaReale", 0))   if stop.get("partenzaReale")   else "  -  "
                 d_dep     = str(stop.get("ritardoPartenza", "-")) if "ritardoPartenza" in stop else "-"
-                s_arr     = format_timestamp_epoch_ms(stop.get("arrivoTeorico", 0))   if stop.get("arrivoTeorico")   else "  -  "
+                s_arr     = format_timestamp_epoch_ms(stop.get("arrivo_teorico", 0))   if stop.get("arrivo_teorico")   else "  -  "
                 a_arr     = format_timestamp_epoch_ms(stop.get("arrivoReale", 0))     if stop.get("arrivoReale")     else "  -  "
                 d_arr     = str(stop.get("ritardoArrivo", "-"))   if "ritardoArrivo"   in stop else "-"
                 passed    = bool(stop.get("arrivoReale") or stop.get("partenzaReale"))
@@ -742,7 +773,7 @@ def main(stdscr):
             status = "🔄 Aggiornamento automatico completato."
         elif app_mode == "details" and time.time() - last_refresh_details > 60:
             train_details = get_train_status(
-                current_train["origin_id"], current_train["numero"], current_train["timestamp_ms"])
+                current_train["origin_id"], current_train["numero"], current_train["timestamp_ms"]) or train_details
             last_refresh_details = time.time()
             status = "🔄 Dettagli aggiornati."
 
@@ -775,15 +806,16 @@ def main(stdscr):
                     last_refresh = time.time()
                     status = "🔄 Risultati aggiornati."
                 elif app_mode == "details":
-                    train_details = get_train_status(
+                    fresh = get_train_status(
                         current_train["origin_id"], current_train["numero"], current_train["timestamp_ms"])
-                    if not train_details:
+                    train_details = fresh or train_details
+                    if not fresh:
                         error_msg = "⚠️  Errore nel recupero dettagli."
                     last_refresh_details = time.time()
                     status = "🔄 Dettagli aggiornati."
 
             elif key == ord('t') and app_mode in ("results", "details", "input"):
-                new_dt = time_picker_modal(stdscr, custom_dt)
+                new_dt = time_picker_modal(stdscr, custom_dt or datetime.now(TZ))
                 if new_dt:
                     custom_dt = new_dt
                     query_time_str = custom_dt.strftime("%d/%m %H:%M")
@@ -874,11 +906,11 @@ def main(stdscr):
                             last_refresh = time.time()
                     elif header_col == 0 and app_mode == "input":
                         if header_row == 0 and dep_name and not dep_id:
-                            dep_id, dep_name = resolve_station(dep_name, stdscr)
-                            if not dep_id: error_msg = "⚠️  Stazione di partenza non trovata."
+                            dep_id, dep_name = lookup_station(dep_name, stdscr)
+                            if not dep_id: error_msg = f"⚠️  {LOOKUP_ERROR}"
                         elif header_row == 1 and arr_name and not arr_id:
-                            arr_id, arr_name = resolve_station(arr_name, stdscr)
-                            if not arr_id: error_msg = "⚠️  Stazione di arrivo non trovata."
+                            arr_id, arr_name = lookup_station(arr_name, stdscr)
+                            if not arr_id: error_msg = f"⚠️  {LOOKUP_ERROR}"
                         if dep_id and arr_id:
                             trains, msg = fetch_trains(dep_id, dep_name, arr_id, arr_name, custom_dt, stdscr)
                             error_msg = msg if not trains else ""
@@ -891,11 +923,11 @@ def main(stdscr):
                     selected_name = favorites[body_selected]
                     if not dep_id:
                         dep_name = selected_name
-                        dep_id, dep_name = resolve_station(dep_name, stdscr)
+                        dep_id, dep_name = lookup_station(dep_name, stdscr)
                         if not dep_id: error_msg = f"⚠️  '{selected_name}' non trovata come partenza."
                     elif not arr_id:
                         arr_name = selected_name
-                        arr_id, arr_name = resolve_station(arr_name, stdscr)
+                        arr_id, arr_name = lookup_station(arr_name, stdscr)
                         if not arr_id: error_msg = f"⚠️  '{selected_name}' non trovata come arrivo."
                     if dep_id and arr_id:
                         trains, msg = fetch_trains(dep_id, dep_name, arr_id, arr_name, custom_dt, stdscr)
@@ -962,11 +994,20 @@ def main(stdscr):
                 vim_mode = "normal"
                 curses.curs_set(0)
                 # Auto-advance field
+                error_msg = ""
                 if header_row == 0 and dep_name:
-                    header_row = 1
+                    if not dep_id:
+                        dep_id, dep_name = lookup_station(dep_name, stdscr)
+                    if dep_id:
+                        header_row = 1
+                    else:
+                        error_msg = f"⚠️  {LOOKUP_ERROR}"
                 elif header_row == 1 and arr_name:
-                    dep_id, dep_name = resolve_station(dep_name, stdscr)
-                    arr_id, arr_name = resolve_station(arr_name, stdscr)
+                    if not arr_id:
+                        arr_id, arr_name = lookup_station(arr_name, stdscr)
+                    if not arr_id:
+                        error_msg = f"⚠️  {LOOKUP_ERROR}"
+                if header_row == 1:
                     if dep_id and arr_id:
                         trains, msg = fetch_trains(dep_id, dep_name, arr_id, arr_name, custom_dt, stdscr)
                         error_msg = msg if not trains else ""
@@ -982,4 +1023,8 @@ def main(stdscr):
                         arr_name += chr(key); arr_id = None
 
 if __name__ == "__main__":
-    curses.wrapper(main)
+    import sys
+    if "--diagnose" in sys.argv:
+        diagnose()
+    else:
+        curses.wrapper(main)
