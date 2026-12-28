@@ -1,0 +1,748 @@
+#!/usr/bin/env python3
+"""SparkBackup — keyboard-driven Restic frontend."""
+import argparse
+import concurrent.futures
+import contextlib
+import curses
+import datetime as dt
+import fcntl
+import getpass
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+os.umask(0o077)
+HOME = Path.home()
+CONFIG = HOME / ".config/sparkbackup"
+STATE = HOME / ".local/state/sparkbackup"
+RESTIC = HOME / ".local/lib/sparkbackup/restic"
+SOURCES = """Documents
+Videos
+Pictures
+Music
+Work
+Downloads
+.instances
+.codex
+Keepass
+.local/share/password-store
+.gnupg
+.ssh
+.cache/zsh/history
+.mozilla/firefox
+"""
+EXCLUDES = """# Restic patterns, one per line. The selected roots already omit
+# LibreWolf, Firefox cache, ~/.local/bin and ~/.local/src.
+**/.mozilla/firefox/*/.parentlock
+**/.mozilla/firefox/*/lock
+**/.gnupg/S.gpg-agent*
+**/.gnupg/S.dirmngr
+"""
+DAY = 86400
+POLICY = ["--keep-daily", "30", "--keep-weekly", "12", "--keep-monthly", "24",
+          "--keep-yearly", "5"]
+
+
+def size(n):
+    for unit in ["B", "KiB", "MiB", "GiB", "TiB"]:
+        if n < 1024 or unit == "TiB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{n} B"
+        n /= 1024
+
+
+def stamp(t):
+    return time.strftime("%d %b %Y  %H:%M", time.localtime(t)) if t else "No local record"
+
+
+def duration(seconds):
+    hours, seconds = divmod(int(seconds), 3600)
+    minutes, seconds = divmod(seconds, 60)
+    return f"{hours:02}:{minutes:02}:{seconds:02}"
+
+
+def progress_line(event, width):
+    done = event.get("bytes_done", event.get("bytes_restored", 0))
+    total = event.get("total_bytes", 0)
+    elapsed = event.get("seconds_elapsed", 0)
+    files = event.get("files_done", event.get("files_restored", 0))
+    if not total:
+        return f"Scanning   {files:,} files   {size(done)}   {duration(elapsed)}"
+    fraction = min(done / total, 1)
+    remaining = event.get("seconds_remaining")
+    if not remaining and done and elapsed >= 5:
+        remaining = elapsed * (total - done) / done
+    eta = duration(remaining) if remaining and remaining > 0 else "estimating"
+    if fraction >= 1:
+        eta = "finalizing"
+    label = f"{int(100*fraction):3}%"
+    if width >= 70:
+        filled = int(14 * fraction)
+        label = "[" + "#" * filled + "-" * (14-filled) + "] " + label
+    fields = [label, "ETA " + eta if fraction < 1 else eta,
+              f"{size(done)} / {size(total)}"]
+    if width >= 88:
+        fields.append(f"{files:,} files")
+    if width >= 106:
+        fields.append("elapsed " + duration(elapsed))
+    return "  ".join(fields)
+
+
+def clean(s):
+    return "".join(c if c.isprintable() else " " for c in str(s))
+
+
+def write_new(path, value):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with path.open("x") as f:
+        f.write(value)
+
+
+def make_config():
+    for name, value in (("include", SOURCES), ("exclude", EXCLUDES)):
+        if not (CONFIG / name).exists():
+            write_new(CONFIG / name, value)
+
+
+def entries(name, default):
+    file = CONFIG / name
+    data = file.read_text() if file.exists() else default
+    return [s.strip() for s in data.splitlines() if s.strip() and not s.lstrip().startswith("#")]
+
+
+def notify(msg):
+    if shutil.which("notify-send"):
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            subprocess.run(["notify-send", "-u", "critical", "SparkBackup", msg],
+                           timeout=5, capture_output=True)
+
+
+class Backup:
+    def __init__(self):
+        self.root = STATE / "personal"
+        self.repo = "rclone:gdrive-personal:SparkBackup"
+        self.tag = "sparkbackup"
+        self.binary = shutil.which("restic") or str(RESTIC)
+        self.password = self.root / "password"
+        self.progress = "Connecting to repository"
+        self.fraction = None
+        self.db = self.root / "status.json"
+        self.info = json.loads(self.db.read_text()) if self.db.exists() else {}
+        self.proc = None
+        self.terminal = False
+
+    def sources(self):
+        roots = []
+        for name in entries("include", SOURCES):
+            path = HOME / Path(name).expanduser()
+            if not path.resolve().is_relative_to(HOME.resolve()) or path.resolve() == HOME.resolve():
+                raise ValueError(f"Choose a specific path under your home directory: {path}")
+            if STATE.resolve().is_relative_to(path.resolve()) or path.resolve().is_relative_to(STATE.resolve()):
+                raise ValueError("The password and backup state must stay outside the source list.")
+            roots.append(path)
+        if not roots:
+            raise ValueError("No sources configured")
+        return roots
+
+    def plan(self):
+        lines = [self.repo, "Included"]
+        for path in self.sources():
+            lines.append(f"{'  ' if path.exists() else '! '}{path}")
+        lines += ["Excluded"] + ["  " + p for p in entries("exclude", EXCLUDES)]
+        lines.append(f"Lists in {CONFIG}")
+        return lines
+
+    def save(self, **values):
+        self.info.update(values)
+        with tempfile.NamedTemporaryFile("w", dir=self.root, delete=False) as tmp:
+            json.dump(self.info, tmp)
+        os.replace(tmp.name, self.db)
+
+    @contextlib.contextmanager
+    def locked(self):
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with (self.root / "operation.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError("Another SparkBackup operation is in progress.") from None
+            self.info = json.loads(self.db.read_text()) if self.db.exists() else {}
+            yield
+
+    def init(self):
+        make_config()
+        if self.password.exists():
+            raise ValueError("Local password exists. Use snapshots to check the connection.")
+        remotes = subprocess.check_output(["rclone", "listremotes", "--long"], text=True)
+        if not re.search(r"^gdrive-personal:\s+drive\s*$", remotes, re.M):
+            raise ValueError("Connect gdrive-personal: first. The university remote will not be used.")
+        subprocess.run(["rclone", "about", "gdrive-personal:"], check=True)
+        if input("Confirm this is your personal Drive by typing PERSONAL: ") != "PERSONAL":
+            raise ValueError("Cancelled")
+        password = getpass.getpass("New repository passphrase (keep a separate recovery copy): ")
+        if len(password) < 20 or password != getpass.getpass("Repeat passphrase: "):
+            raise ValueError("Use a matching passphrase with at least 20 characters.")
+        write_new(self.password, password + "\n")
+        # Preserve this password even if initialization failed halfway.
+        self.run("init")
+        return ["Created personal repository. No files uploaded yet."]
+
+    def connect(self):
+        """Validate a recovery password against Drive before saving it locally."""
+        if self.password.exists():
+            raise ValueError("Use connect only for an existing personal repository on a new machine.")
+        if not sys.stdin.isatty():
+            raise ValueError("Enter the recovery password in a terminal.")
+        original = self.password
+        with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+            self.password = Path(tmp) / "password"
+            try:
+                write_new(self.password, getpass.getpass("Existing Restic passphrase: ") + "\n")
+                data = self.snapshots()
+                if not data:
+                    raise ValueError("No personal SparkBackup snapshots found. Check the remote.")
+                os.link(self.password, original)
+            finally:
+                self.password = original
+        return [f"Connected to {self.repo}", f"{len(data)} snapshots", "Latest   " + snap_label(data[0])]
+
+    def report(self, text):
+        self.progress = text
+        if self.terminal:
+            width = max(1, shutil.get_terminal_size().columns - 1)
+            print("\r\033[K" + text[:width], file=sys.stderr, end="", flush=True)
+
+    def run(self, *args, progress=False):
+        if self.terminal:
+            self.report(f"Restic {args[0]}   Connecting…")
+        try:
+            return self._run(*args, progress=progress)
+        finally:
+            if self.terminal:
+                print("\r\033[K", end="", file=sys.stderr, flush=True)
+
+    def _run(self, *args, progress=False):
+        if not self.password.exists():
+            raise ValueError("No local key. For an existing personal repository use --profile personal connect.")
+        st = self.password.stat()
+        if st.st_uid != os.getuid() or st.st_mode & 0o077 or self.password.is_symlink():
+            raise ValueError("Use an owner-only password file (chmod 600).")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("RESTIC_")}
+        env.update(RESTIC_REPOSITORY=self.repo, RESTIC_PASSWORD_FILE=str(self.password),
+                   RESTIC_CACHE_DIR=str(self.root / "cache"), GOMAXPROCS="4")
+        cmd = [self.binary, *map(str, args)]
+        if progress:
+            cmd.insert(2, "--json")
+        result = []
+        with tempfile.TemporaryFile() as err:
+            with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=err, env=env, text=True, errors="replace") as p:
+                self.proc = p
+                try:
+                    for line in p.stdout:
+                        if not progress:
+                            result.append(line)
+                            continue
+                        event = json.loads(line)
+                        if event.get("message_type") == "summary":
+                            result.append(line)
+                            self.report("Verifying restored files…" if args[0] == "restore" else "Finalizing snapshot…")
+                        elif event.get("message_type") == "status":
+                            self.fraction = min(1, event.get("percent_done", 0))
+                            width = shutil.get_terminal_size().columns if self.terminal else 60
+                            self.report(progress_line(event, width))
+                    code = p.wait()
+                except BaseException:
+                    p.terminate()
+                    raise
+                finally:
+                    self.proc = None
+            if code:
+                err.seek(0)
+                msg = err.read().decode(errors="replace").strip()
+                raise RuntimeError(f"Restic {args[0]} failed ({code}). " + clean(msg[-750:]))
+        return "".join(result)
+
+    def backup(self, dry=False):
+        sources = self.sources()
+        for path in sources:
+            if not path.exists() or path.is_symlink():
+                raise ValueError(f"Missing or symlinked root: {path}")
+        cmd = ["backup", "--tag", self.tag]
+        for pattern in entries("exclude", EXCLUDES):
+            cmd += ["--exclude", pattern]
+        if dry:
+            cmd += ["--dry-run"]
+        self.progress = "Scanning files"
+        summary = json.loads(self.run(*cmd, "--", *sources, progress=True))
+        total = summary["total_bytes_processed"]
+        added = summary.get("data_added_packed", summary["data_added"])
+        if not dry:
+            self.save(last=time.time(), total=total, added=added, snapshot=summary["snapshot_id"][:8],
+                      error="", files=summary["total_files_processed"])
+        return ["Preview only" if dry else "Snapshot  " + self.info["snapshot"],
+                f"{summary['total_files_processed']:,} files   {size(total)}",
+                f"New {summary['files_new']}   Changed {summary['files_changed']}   Unchanged {summary['files_unmodified']}",
+                f"New packed data   {size(added)}"]
+
+    def snapshots(self):
+        data = json.loads(self.run("snapshots", "--tag", self.tag, "--json")) or []
+        return sorted(data, key=lambda x: x["time"], reverse=True)
+
+    def refresh(self):
+        data = self.snapshots()
+        latest = data[0] if data else {}
+        summary = latest.get("summary", {})
+        when = dt.datetime.fromisoformat(latest["time"]).timestamp() if data else 0
+        self.save(last=when, count=len(data), snapshot=latest.get("short_id", ""),
+                  total=summary.get("total_bytes_processed", 0), files=summary.get("total_files_processed", 0))
+        return self.status()
+
+    def status(self):
+        info = self.info
+        rows = [self.repo, "Latest backup   " + stamp(info.get("last")),
+                "Snapshot        " + info.get("snapshot", "Unknown"),
+                "Last check      " + stamp(info.get("checked"))]
+        if not info.get("last"):
+            rows.append("No snapshots recorded")
+        if info.get("last"):
+            rows += [f"{info.get('files', 0):,} files   {size(info.get('total', 0))}"]
+            if time.time() - info["last"] > 2 * DAY:
+                rows.append("Overdue by daily schedule")
+        if info.get("error"):
+            rows.append("Last failure   " + info["error"])
+        return rows
+
+    def snapshot(self, ident):
+        data = self.snapshots()
+        matches = data[:1] if ident == "latest" else [s for s in data if s["id"].startswith(ident)]
+        if len(matches) != 1:
+            raise ValueError("No matching snapshot or ambiguous ID.")
+        return matches[0]
+
+    def contents(self, ident, path):
+        lines = self.run("ls", "--json", ident, path).splitlines()
+        nodes = [json.loads(line) for line in lines]
+        return sorted([n for n in nodes if n.get("struct_type") == "node" and
+                       str(Path(n["path"]).parent) == path and n["path"] != path],
+                      key=lambda n: (n["type"] != "dir", n["path"].casefold()))
+
+    def restore(self, ident, path="/", target=None):
+        snap = self.snapshot(ident)
+        dest = Path(target).expanduser().resolve() if target else HOME / "Restored"
+        if not dest.is_dir() and target:
+            raise ValueError("Choose an existing destination directory.")
+        dest.mkdir(mode=0o700, exist_ok=True)
+        args = []
+        estimate = snap.get("summary", {}).get("total_bytes_processed", 0)
+        if path != "/":
+            if not path.startswith("/") or str(Path(path)) != path or ".." in Path(path).parts:
+                raise ValueError("Use the absolute path from the snapshot.")
+            nodes = self.contents(snap["id"], str(Path(path).parent))
+            node = next((n for n in nodes if n["path"] == path), None)
+            if not node:
+                raise ValueError("Path not found in snapshot.")
+            if node["type"] == "dir":
+                self.progress = "Measuring selected folder"
+                estimate = sum(json.loads(line).get("size", 0) for line in
+                               self.run("ls", "--recursive", "--json", snap["id"], path).splitlines())
+            else:
+                estimate = node.get("size", 0)
+            pattern = "".join("\\" + c if c in "*?[]\\" else c for c in path)
+            args += ["--include", pattern]
+        if estimate + 256 * 1024**2 > shutil.disk_usage(dest).free:
+            raise ValueError(f"Insufficient space for {size(estimate)} plus 256 MiB reserve.")
+        folder = Path(tempfile.mkdtemp(prefix="spark-" + snap["id"][:8] + "-", dir=dest))
+        self.progress = "Restoring and verifying"
+        try:
+            self.run("restore", snap["id"], "--target", folder, "--verify", "--overwrite", "never",
+                     *args, progress=True)
+            out = folder / path.lstrip("/")
+            if not os.path.lexists(out):
+                raise ValueError("Restic did not restore the selected path.")
+        except Exception as e:
+            raise RuntimeError(f"Partial restore at {folder}. {e}") from e
+        return ["Restored and verified", str(out)]
+
+    def check(self, full=False):
+        self.progress = "Reading all backup data" if full else "Checking repository structure"
+        self.run("check", *(["--read-data"] if full else []))
+        self.save(checked=time.time(), error="")
+        return ["Full data verified" if full else "Repository structure verified"]
+
+    def retention(self, apply=False):
+        args = ["forget", "--tag", self.tag, "--group-by", "host,paths", *POLICY]
+        return self.run(*args, "--prune" if apply else "--dry-run").splitlines()
+
+    def due(self):
+        rows = []
+        now = time.time()
+        age = now - self.info.get("last", 0)
+        if self.info.get("last") and age > 2 * DAY and now - self.info.get("warned", 0) > DAY:
+            notify("Personal backup is over 48 hours old. Retrying now.")
+            self.save(warned=now)
+        if age >= DAY:
+            rows.extend(self.backup())
+        if now - self.info.get("checked", 0) >= 7 * DAY:
+            rows.extend(self.check())
+        return rows or ["Up to date"]
+
+
+def snap_label(s):
+    t = dt.datetime.fromisoformat(s["time"]).astimezone()
+    return f"{s['id'][:8]}   {t:%d %b %Y  %H:%M}   {size(s.get('summary', {}).get('total_bytes_processed', 0))}"
+
+
+def timer_state():
+    if shutil.which("systemctl"):
+        try:
+            check = subprocess.run(["systemctl", "--user", "is-active", "sparkbackup-personal.timer"],
+                                   capture_output=True, text=True, timeout=3)
+            return check.stdout.strip() or "unavailable"
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return "unavailable"
+
+
+def schedule(action):
+    if action == "show":
+        state = timer_state()
+        return ["Personal timer   " + state,
+                "Hourly check, daily backup, weekly integrity check.",
+                "Missed runs catch up when the user session resumes."]
+    unitdir = HOME / ".config/systemd/user"
+    unitdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    name = "sparkbackup-personal"
+    here = str(Path(__file__).resolve())
+    if any(c in here for c in '"%\\\n$'):
+        raise ValueError("Use a simple path for the launcher.")
+    service = f"""[Unit]
+Description=SparkBackup daily backup and weekly check
+
+[Service]
+Type=oneshot
+ExecStart="{here}" --profile personal due
+Nice=10
+"""
+    timer = """[Unit]
+Description=Check SparkBackup schedule hourly
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+OnStartupSec=5min
+
+[Install]
+WantedBy=timers.target
+"""
+    ctl = ["systemctl", "--user"]
+    if action == "enable":
+        if not (STATE / "personal/password").exists():
+            raise ValueError("Initialize the personal repository first.")
+        for ext, text in [("service", service), ("timer", timer)]:
+            p = unitdir / (name + "." + ext)
+            if p.exists() and p.read_text() != text:
+                raise ValueError(f"Refusing to overwrite {p}")
+            if not p.exists():
+                write_new(p, text)
+        subprocess.run(ctl + ["daemon-reload"], check=True)
+    subprocess.run(ctl + [action, "--now", name + ".timer"], check=True)
+    return ["Personal timer " + action + "d"]
+
+
+class Menu:
+    def __init__(self, screen, app):
+        self.s = screen
+        self.app = app
+        curses.curs_set(0)
+        curses.set_escdelay(30)
+        self.s.keypad(True)
+        self.colors = [0, curses.A_BOLD, curses.A_DIM, curses.A_REVERSE, curses.A_BOLD]
+        if curses.has_colors():
+            curses.start_color()
+            curses.use_default_colors()
+            palette = [(252, 234), (215, 234), (246, 234), (232, 215), (114, 234)]
+            if curses.COLORS < 256:
+                palette = [(7, 0), (3, 0), (7, 0), (0, 3), (2, 0)]
+            for i, pair in enumerate(palette):
+                curses.init_pair(i + 1, *pair)
+                self.colors[i] = curses.color_pair(i + 1)
+        self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+
+    def paint(self, title, rows, index=0, footer="j/k  Move     Enter  Select     Esc  Back", select=True):
+        self.s.erase()
+        height, width = self.s.getmaxyx()
+        if height < 14 or width < 48:
+            with contextlib.suppress(curses.error):
+                self.s.addnstr(0, 0, "Resize to at least 48 x 14", width - 1)
+            self.s.refresh()
+            return
+        w, h = min(76, width - 2), min(21, height - 1)
+        win = self.s.derwin(h, w, (height - h) // 2, (width - w) // 2)
+        win.bkgd(" ", self.colors[0])
+        win.erase()
+        win.attrset(self.colors[2])
+        win.box()
+
+        def put(y, x, text, col=0, bold=False):
+            with contextlib.suppress(curses.error):
+                win.addnstr(y, x, clean(text), w - x - 2, self.colors[col] | (curses.A_BOLD if bold else 0))
+
+        label = "PERSONAL"
+        put(1, 3, "✦  SPARK   /   BACKUP", 1, True)
+        put(1, w - len(label) - 3, label, 1)
+        put(2, 3, "─" * (w - 6), 2)
+        put(3, 3, title, 0, True)
+        last = self.app.info.get("last", 0)
+        when = stamp(last) if self.app.password.exists() else "Setup needed"
+        put(4, 3, "Last backup   " + when, 4 if time.time() - last < DAY * 2 else 2)
+        if w >= 62 and last:
+            info = self.app.info
+            detail = f"{info.get('files', 0):,} files  ·  {size(info.get('total', 0))}"
+            put(4, w - len(detail) - 3, detail, 2)
+        visible = h - 9
+        start = min(max(0, index - visible // 2), max(0, len(rows) - visible))
+        for y, row in enumerate(rows[start:start + visible], 6):
+            active = select and y - 6 + start == index
+            text = clean(row)
+            if len(text) > w - 9:
+                text = text[:w - 10] + "…"
+            put(y, 3, ((" › " if active else "   ") + text).ljust(w - 6), 3 if active else 0)
+        put(h - 3, 3, "─" * (w - 6), 2)
+        if len(rows) > visible:
+            footer = f"{index+1}/{len(rows)}   " + footer
+        put(h - 2, 3, footer, 2)
+        self.s.noutrefresh()
+        win.noutrefresh()
+        curses.doupdate()
+
+    def pick(self, title, rows, view=False, browse=False):
+        index = 0
+        if not rows:
+            rows, view = ["Nothing here"], True
+        while True:
+            footer = ("j/k  Scroll    Esc  Back" if view else
+                      "l  Open   h  Up   r  Restore   Esc  Back" if browse else
+                      "j/k  Move    Enter  Select    Esc  Back")
+            self.paint(title, rows, index, footer, not view)
+            key = self.s.getch()
+            if key in (27, ord("q")) or (view and key in (10, 13)):
+                return None
+            if key in (ord("h"), curses.KEY_LEFT, 127):
+                return "up" if browse else None
+            if key in (ord("j"), curses.KEY_DOWN):
+                index = min(index + 1, len(rows) - 1)
+            if key in (ord("k"), curses.KEY_UP):
+                index = max(index - 1, 0)
+            if key in (ord("g"), curses.KEY_HOME):
+                index = 0
+            if key in (ord("G"), curses.KEY_END):
+                index = len(rows) - 1
+            if key in (curses.KEY_NPAGE, curses.KEY_PPAGE):
+                index = max(0, min(len(rows)-1, index + (8 if key == curses.KEY_NPAGE else -8)))
+            if not view:
+                if key in (10, 13, curses.KEY_ENTER, ord("l"), curses.KEY_RIGHT):
+                    return index
+                if browse and key == ord("r"):
+                    return ("restore", index)
+                if not browse and 49 <= key <= 57 and key-49 < len(rows):
+                    return key-49
+
+    def work(self, title, fn):
+        self.app.fraction = None
+        self.app.progress = "Connecting to repository"
+        def task():
+            with self.app.locked():
+                return fn()
+        future = self.pool.submit(task)
+        i = 0
+        while not future.done():
+            f = self.app.fraction
+            bar = ("━" * int(32*f)).ljust(32, "─") if f is not None else "─"*(i%29)+"━━━"+"─"*(28-i%29)
+            self.paint(title, ["", bar, self.app.progress], footer="Working   ·   Ctrl+C to interrupt", select=False)
+            time.sleep(.12)
+            i += 1
+        return future.result()
+
+    def show(self, title, lines):
+        import textwrap
+        rows = []
+        for line in lines:
+            rows.extend(textwrap.wrap(clean(line), max(25, min(65, self.s.getmaxyx()[1]-12))) or [""])
+        self.pick(title, rows, view=True)
+
+    def browse(self):
+        snaps = self.work("Reading snapshots", self.app.snapshots)
+        choice = self.pick("Snapshots   /   newest first", [snap_label(s) for s in snaps])
+        if choice is None:
+            return
+        snap = snaps[choice]
+        ident = snap["id"]
+        path = snap["paths"][0] if len(snap["paths"]) == 1 else "/"
+        while True:
+            nodes = self.work("Reading directory", lambda: self.app.contents(ident, path))
+            labels = ["[Restore entire snapshot]", "[Restore this directory]"]
+            labels += [("▸ " if n["type"] == "dir" else "  ") + Path(n["path"]).name for n in nodes]
+            action = self.pick(ident[:8] + "   " + path, labels, browse=True)
+            if action is None:
+                return
+            if action == "up":
+                if path == "/":
+                    return
+                path = str(Path(path).parent)
+                continue
+            idx = action[1] if isinstance(action, tuple) else action
+            chosen = "/" if idx == 0 else path if idx == 1 else nodes[idx-2]["path"]
+            if idx >= 2 and nodes[idx-2]["type"] == "dir" and action == idx:
+                path = chosen
+                continue
+            if self.pick("Restore to a new folder in ~/Restored?", ["Cancel", "Restore  " + chosen]) == 1:
+                result = self.work("Restoring", lambda: self.app.restore(ident, chosen))
+                self.show("Recovery complete", result)
+                return
+
+    def scheduling(self, state):
+        if state not in ("active", "inactive"):
+            self.show("Schedule", schedule("show"))
+            return
+        action = "disable" if state == "active" else "enable"
+        choice = self.pick(f"Daily backups  /  {state}", [
+            "View schedule details", action.capitalize() + " daily backups"])
+        if choice == 0:
+            rows = schedule("show")
+            for key, period, label in [("last", DAY, "Backup"), ("checked", 7 * DAY, "Check")]:
+                previous = self.app.info.get(key)
+                due = previous + period if previous else 0
+                rows.append(label + " due   " + (stamp(due) if due > time.time() else "next hourly check"))
+            self.show("Automatic backups", rows)
+        elif choice == 1 and self.pick(action.capitalize() + " automatic backups?",
+                                       ["Cancel", "Confirm " + action]) == 1:
+            self.show("Schedule", schedule(action))
+
+    def main(self):
+        app = self.app
+        try:
+            while True:
+                state = timer_state()
+                options = ["1   Back up now", "2   Browse snapshots and restore", "3   Check repository",
+                           "4   Refresh status", "5   Files and exclusions", "6   Preview retention",
+                           "7   Schedule  ·  " + state, "8   Quit"]
+                i = self.pick(app.repo.split(":", 1)[-1], options)
+                if i is None or i == 7:
+                    break
+                try:
+                    if i == 6:
+                        self.scheduling(state)
+                    elif i == 1:
+                        self.browse()
+                    elif i == 4:
+                        self.show("Backup plan", app.plan())
+                    elif i == 0:
+                        choice = self.pick("Personal Drive  /  SparkBackup",
+                                           ["Cancel", "Create encrypted snapshot", "Preview only  ·  no upload"])
+                        if choice in (1, 2):
+                            dry = choice == 2
+                            title = "Preview" if dry else "Back up now"
+                            self.show(title, self.work(title, lambda: app.backup(dry)))
+                    else:
+                        title = options[i][4:]
+                        self.show(title, self.work(title, {2: app.check, 3: app.refresh, 5: app.retention}[i]))
+                except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as e:
+                    self.show("Operation stopped", [str(e)])
+        finally:
+            if self.app.proc:
+                self.app.proc.terminate()
+            self.pool.shutdown()
+
+
+def cli():
+    p = argparse.ArgumentParser(description="SparkBackup • encrypted Restic backups")
+    p.add_argument("--profile", choices=["personal"], default="personal", help=argparse.SUPPRESS)
+    sub = p.add_subparsers(dest="action")
+    sub.add_parser("connect", help="recover access to an existing personal repository on a new machine")
+    for action in ["menu", "init", "config", "plan", "block", "status", "snapshots", "due"]:
+        sub.add_parser(action)
+    sub.add_parser("now").add_argument("--dry-run", action="store_true")
+    sub.add_parser("check").add_argument("--full", action="store_true")
+    sub.add_parser("retention").add_argument("--apply", action="store_true")
+    sub.add_parser("schedule").add_argument("mode", choices=["show", "enable", "disable"])
+    for name in ("ls", "restore"):
+        sp = sub.add_parser(name)
+        sp.add_argument("snapshot", nargs="?", default="latest")
+        sp.add_argument("path", nargs="?", default="/")
+        if name == "restore":
+            sp.add_argument("--target")
+    a = p.parse_args()
+    app = Backup()
+    action = a.action
+    if not action or action == "menu":
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            p.error("Use a terminal or a command such as plan.")
+        curses.wrapper(lambda screen: Menu(screen, app).main())
+        return
+    if action == "block":
+        last = app.info.get("last", 0)
+        if app.info.get("error"):
+            print("Backup !")
+        elif not last:
+            print("Backup ?")
+        else:
+            hours = max(0, int((time.time() - last) / 3600))
+            print("Backup " + (f"{hours}h" if hours < 48 else f"! {hours//24}d"))
+        return
+    if action == "plan":
+        print(*app.plan(), sep="\n")
+        return
+    if action == "config":
+        make_config()
+        print("Personal lists:", CONFIG)
+        return
+    if action == "schedule":
+        print(*schedule(a.mode), sep="\n")
+        return
+    app.terminal = sys.stderr.isatty() and os.environ.get("TERM") != "dumb"
+    with app.locked():
+        try:
+            if action == "connect":
+                result = app.connect()
+            elif action == "init":
+                result = app.init()
+            elif action == "now":
+                result = app.backup(a.dry_run)
+            elif action == "snapshots":
+                result = [snap_label(s) for s in app.snapshots()]
+            elif action == "status":
+                result = app.refresh()
+            elif action == "check":
+                result = app.check(a.full)
+            elif action == "ls":
+                result = [n["path"] for n in app.contents(app.snapshot(a.snapshot)["id"], a.path)]
+            elif action == "restore":
+                result = app.restore(a.snapshot, a.path, a.target)
+            elif action == "due":
+                result = app.due()
+            elif action == "retention":
+                if a.apply and input("Type PRUNE to permanently remove old snapshots: ") != "PRUNE":
+                    raise ValueError("Retention not applied.")
+                result = app.retention(a.apply)
+            print(*(clean(line) for line in result), sep="\n")
+        except Exception as e:
+            if action in ("now", "check", "due") and not getattr(a, "dry_run", False):
+                app.save(error=f"{action} failed on {stamp(time.time())}")
+                notify(f"{a.profile} {action} failed. Check sparkbackup status.")
+            raise
+
+
+if __name__ == "__main__":
+    try:
+        cli()
+    except KeyboardInterrupt:
+        sys.exit("Interrupted")
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError, EOFError, curses.error) as error:
+        sys.exit("SparkBackup: " + clean(error))
+
