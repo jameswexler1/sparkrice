@@ -1,6 +1,12 @@
 #!/bin/bash
+set -euo pipefail
+SCANNER="$HOME/.local/bin/scan-dotfiles"
+[[ -x "$SCANNER" ]] || { echo "Missing scan-dotfiles" >&2; exit 1; }
 # Define the target directory for your dotfiles repo
 DOTFILES_DIR="$HOME/Work/GITHUB/sparkrice"
+if [[ ${1:-} == --check ]]; then
+    exec "$SCANNER" "$DOTFILES_DIR"
+fi
 mkdir -p "$DOTFILES_DIR"
 
 # List of exact files/directories to include, based on voidrice tree (excluding repo metadata)
@@ -75,6 +81,7 @@ INCLUDES=(
 
 # List of patterns to exclude (sensitive or irrelevant; expand as needed for your setup)
 EXCLUDES=(
+    ".config/secrets"
     ".ssh"
     ".gnupg"
     ".password-store"
@@ -129,7 +136,7 @@ done
 BIN_SRC_DIR="$HOME/.local/bin"
 BIN_DEST_DIR="$DOTFILES_DIR/.local/bin"
 mkdir -p "$BIN_DEST_DIR"
-BIN_EXCLUDES=("askgemini.py" "summarizer.py" "gemini_query")
+BIN_EXCLUDES=("__pycache__" "sendtelegram.py")
 
 for file in "$BIN_SRC_DIR"/*; do
     [ -e "$file" ] || continue
@@ -145,6 +152,10 @@ for file in "$BIN_SRC_DIR"/*; do
     fi
 done
 
-echo "Dotfiles copied to $DOTFILES_DIR (mirroring sparkrice structure with your custom versions)."
-echo "Review contents (e.g., tree -a $DOTFILES_DIR), remove/edit any sensitive info, then init Git: cd $DOTFILES_DIR && git init && git add . && git commit -m 'Initial commit'."
-notify-send "Collector of Dotfiles" "Finished collecting. Check repo"
+# Include old files in the audit even if they are no longer copied.
+if ! "$SCANNER" "$DOTFILES_DIR"; then
+    notify-send "Collector of Dotfiles" "Possible secrets. Review the terminal output before committing." || true
+    exit 1
+fi
+echo "Collected in $DOTFILES_DIR. No known credential patterns found. Review the diff before committing."
+notify-send "Collector of Dotfiles" "Collection and credential scan complete." || true

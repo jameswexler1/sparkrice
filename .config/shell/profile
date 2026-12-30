@@ -67,6 +67,8 @@ export BIB="$HOME/.local/share/biblatex/uni.bib"
 
 [ ! -f "$XDG_CONFIG_HOME/shell/shortcutrc" ] && setsid -f shortcuts >/dev/null 2>&1
 
+[ ! -r "$HOME/.config/shell/api-env" ] || . "$HOME/.config/shell/api-env"
+
 # Start graphical server on user's current tty if not already running.
 [ "$(tty)" = "/dev/tty1" ] && ! pidof -s Xorg >/dev/null 2>&1 && exec startx "$XINITRC"
 

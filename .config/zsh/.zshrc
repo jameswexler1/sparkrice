@@ -155,3 +155,8 @@ source /usr/share/fzf/key-bindings.zsh
 
 # add codex instances scripts to PATH
 export PATH="$HOME/.instances/codex/bin:$PATH"
+
+# Also load keys in new terminals opened before the next login.
+if [[ -z ${GEMINI_API_KEY:-} || -z ${GEMINI_API_KEY_OTAVIO:-} || -z ${ANTHROPIC_API_KEY:-} ]]; then
+    [ ! -r "$HOME/.config/shell/api-env" ] || . "$HOME/.config/shell/api-env"
+fi

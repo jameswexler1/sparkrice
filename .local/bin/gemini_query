@@ -1,0 +1,84 @@
+#!/bin/bash
+
+# Usage: gemini.sh [options] [prompt...]
+# Options:
+#   --cli          CLI mode (takes prompt as args; default is dmenu)
+#   --help         Show this help
+
+MODEL="gemini-2.5-flash"
+ENDPOINT="https://generativelanguage.googleapis.com/v1beta/models/$MODEL:generateContent"
+
+# Defaults
+MODE="dmenu"
+
+# Parse options
+while [[ "$1" == --* ]]; do
+    case "$1" in
+        --cli) MODE="cli"; shift ;;
+        --help) echo "Usage: ..."; exit 0 ;;
+        *) echo "Unknown option: $1"; exit 1 ;;
+    esac
+done
+
+# Get prompt
+if [ "$MODE" = "dmenu" ]; then
+    PROMPT=$(echo "" | dmenu -p "Gemini prompt:")
+    [ -z "$PROMPT" ] && exit 0  # Cancel if empty
+else
+    PROMPT="$*"
+    [ -z "$PROMPT" ] && { echo "Provide a prompt."; exit 1; }
+fi
+
+# Build JSON payload
+PAYLOAD=$(jq -n --arg prompt "$PROMPT" '{
+    contents: [{
+        role: "user",
+        parts: [{ text: $prompt }]
+    }]
+}')
+
+# Keep the credential out of the URL and curl's command-line arguments.
+if [[ -z ${GEMINI_API_KEY:-} && -r "$HOME/.config/shell/api-env" ]]; then
+    . "$HOME/.config/shell/api-env"
+fi
+API_KEY=${GEMINI_API_KEY:-}
+[[ -n "$API_KEY" ]] || {
+    notify-send "Gemini" "Missing GEMINI_API_KEY. Check ~/.config/secrets/api-keys"
+    exit 1
+}
+FULL_RESPONSE=$(curl -s -X POST "$ENDPOINT" \
+    -H "Content-Type: application/json" \
+    -H @- -d "$PAYLOAD" <<<"x-goog-api-key: $API_KEY" 2>/dev/null)
+unset API_KEY
+
+# Parse the text response
+RESPONSE=$(echo "$FULL_RESPONSE" | jq -r '.candidates[0].content.parts[0].text' 2>/dev/null)
+
+if [ -z "$RESPONSE" ] || [ "$RESPONSE" = "null" ]; then
+    # Output error to stderr or notify
+    ERROR_MSG="Error: Gemini request failed. Check your connection, API key and quota."
+    if [ "$MODE" = "cli" ]; then
+        echo "$ERROR_MSG" >&2
+    else
+        notify-send "Gemini Error" "$ERROR_MSG" -t 300000
+    fi
+    exit 1
+fi
+
+# Display response
+if [ "$MODE" = "dmenu" ]; then
+    notify-send "Gemini Response" "$RESPONSE" -t 300000 \
+        -h string:frcolor:#ff0000 -h int:frwidth:2  # Red borders
+else
+    echo "$RESPONSE"  # Stdout for CLI
+fi
+
+# After display, prompt to save and open (in dmenu mode only)
+if [ "$MODE" = "dmenu" ]; then
+    SAVE_CHOICE=$(echo -e "y\nn" | dmenu -p "Save and open in editor? (y/n)")
+    if [ "$SAVE_CHOICE" = "y" ]; then
+        TMPFILE="/tmp/gemini-response.md"
+        echo "$RESPONSE" > "$TMPFILE"
+        st -e ${EDITOR:-vi} "$TMPFILE"  # Open in st with your EDITOR (or vi)
+    fi
+fi

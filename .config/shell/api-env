@@ -1,0 +1,23 @@
+# Sourced by the login profile and interactive shells. Read values as data.
+_load_user_api_keys() {
+    case $- in *x*) return 0 ;; esac
+    local dir="$HOME/.config/secrets" owner name value
+    [ -f "$dir/api-keys" ] || return 0
+    owner=$(id -u) || return 1
+    if [ -L "$dir" ] || [ -L "$dir/api-keys" ] ||
+       [ "$(stat -c '%u:%a' "$dir")" != "$owner:700" ] ||
+       [ "$(stat -c '%u:%a' "$dir/api-keys")" != "$owner:600" ]; then
+        printf '%s\n' 'API keys skipped. Check ~/.config/secrets (700) and api-keys (600).' >&2
+        return 0
+    fi
+    while IFS='=' read -r name value || [ -n "$name" ]; do
+        case "$name" in
+            GEMINI_API_KEY|GEMINI_API_KEY_OTAVIO|ANTHROPIC_API_KEY)
+                if [ -n "$value" ]; then
+                    export "$name=$value"
+                fi ;;
+        esac
+    done < "$dir/api-keys"
+}
+_load_user_api_keys
+unset -f _load_user_api_keys
