@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check file contents without printing matching lines or following links."""
-import os
+import hashlib
+import mmap
 from pathlib import Path
 import re
 import stat
@@ -29,18 +30,49 @@ def files(path):
         yield path
 
 
+# Only these exact upstream byte sequences in the corresponding ELF
+# executables are exempt. All other hits in the same file still count.
+# tulir/whatsmeow c386243a72ba, binary/token/token.go
+WHATS_MEOW = "7ab242f431236c83b2aeabba8d1ea0bb79619191ea1abacb68fdad4cf6a2c99f"
+# cloudflare/cloudflared 81a53555aa82, tlsconfig/hello_ca.go
+HELLO_KEY = "17ac4c2ca3deb87202cd2c101d4da9d4f4c0ec3d51a0381729329102b28e61a4"
+
+
+# Two runs of packed Go strings (5,203 and 4,488 bytes) containing sk-.
+CLOUDFLARED_STRINGS = {
+    "b30c37e12a4da0a2b570ce2a5e454527570a2f8ca16c77c09c8dfc1ec4d3516c",
+    "3e72a46f65abe6c6ea350a216979cb6b218eaebc8309cf2e40ab272698094017",
+}
+
+
+def upstream(name, kind, data, hit):
+    if data[:4] != b"\x7fELF":
+        return False
+    if kind == "Google API key" and name in ("vimwhat", "vimwhat_mine_pre_compat_additions"):
+        return hashlib.sha256(hit.group()).hexdigest() == WHATS_MEOW
+    if kind == "OpenAI-style API key" and name == "cloudflared":
+        return hashlib.sha256(hit.group()).hexdigest() in CLOUDFLARED_STRINGS
+    if kind == "private key" and name == "cloudflared":
+        # The public Hello certificate key runs through its footer (287 bytes).
+        block = data[hit.start():hit.start()+287]
+        return hashlib.sha256(block).hexdigest() == HELLO_KEY
+    return False
+
+
 def check(path):
     if '.config/secrets' in path.as_posix():
         return {'private configuration'}
     found = set()
     with path.open('rb') as f:
-        tail = b''
-        while block := f.read(256 * 1024):
-            chunk = tail + block
+        if not f.read(1):
+            return found
+        # Match across page boundaries, including the complete PEM fixture.
+        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
             for kind, regex in PATTERNS.items():
-                if regex.search(chunk):
-                    found.add(kind)
-            tail = chunk[-256:]
+                for hit in regex.finditer(data):
+                    if not upstream(path.name, kind, data, hit):
+                        found.add(kind)
+                        break
     return found
 
 

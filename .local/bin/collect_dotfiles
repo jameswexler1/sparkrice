@@ -98,6 +98,7 @@ EXCLUDES=(
     ".local/bin/radian"
     ".local/bin/agy"
     ".local/bin/curl-cffi"
+    ".local/bin/cloudflared"
     ".local/share/keyrings"
     ".config/shell/shortcutrc"
     ".config/shell/shortcutenvrc"
