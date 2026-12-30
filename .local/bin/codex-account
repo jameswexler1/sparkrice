@@ -12,6 +12,7 @@ usage() {
   echo "Usage:"
   echo "  codex-account new <name>       Create an account using shared conversations"
   echo "  codex-account rename [old new] Rename an account (fuzzy picker if omitted)"
+  echo "  codex-account move OLD NEW    Preview and confirm an exact project rename (see move -h)"
   echo "  codex-account sync             Import updates from older running instances"
 }
 
@@ -85,6 +86,10 @@ case "${1:-}" in
     echo "Renamed: codex-$selected → codex-$newname"
     ;;
 
+  move)
+    shift
+    exec python3 "$INSTANCES_DIR/lib/project_move.py" move "$@"
+    ;;
   sync) sync_history --verbose ;;
   -h|--help) usage ;;
   *) usage; exit 1 ;;
